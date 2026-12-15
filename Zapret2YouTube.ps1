@@ -3,7 +3,7 @@
 $ErrorActionPreference = "Stop"
 
 # === НАСТРОЙТЕ ПОД СВОЙ GITHUB-РЕПОЗИТОРИЙ ===
-$RepoOwner = "YOUR_GITHUB_USERNAME"
+$RepoOwner = "vitamin48"
 $RepoName  = "Zapret2YouTube"
 $Branch    = "main"
 # =============================================
@@ -22,7 +22,7 @@ $CodeDir = Join-Path $AppDir "app"
 $AppCommitFile = Join-Path $AppDir ".app_commit"
 $ReqHashFile = Join-Path $AppDir ".req_hash"
 
-if ($RepoOwner -eq "vitamin48") {
+if ($RepoOwner -eq "YOUR_GITHUB_USERNAME") {
     Write-Host "[!] Укажите ваш GitHub username в переменной `$RepoOwner внутри Zapret2YouTube.ps1!" -ForegroundColor Red
     return
 }
