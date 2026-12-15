@@ -47,6 +47,7 @@ from core.updater import (
     BundlePaths,
     check_and_update_bundle,
     check_and_update_deno,
+    discover_bundle_paths,
     sync_runtime_configs,
 )
 
@@ -111,6 +112,19 @@ def ensure_sac_allows_execution(sec: SecurityStatus, strict_auto: bool = False) 
     if strict_auto:
         return Confirm.ask("Вы отключили Smart App Control и хотите продолжить?", default=False)
     return Confirm.ask("Всё равно попытаться продолжить?", default=False)
+
+
+def ensure_defender_exclusion_before_download() -> None:
+    """Offer adding APP_DIR to Defender exclusions before downloading zapret-win-bundle to avoid quarantine."""
+    sec = get_security_status()
+    if sec.defender_realtime and sec.app_dir_excluded is False:
+        console.print("\n[yellow][!] Защитник Windows активен, а папка приложения ещё не в исключениях.[/yellow]")
+        console.print(
+            f"[dim]Архив zapret-win-bundle содержит WinDivert/winws2.exe и без исключения может быть удалён Защитником при скачивании.[/dim]")
+        if Confirm.ask(f"Добавить папку {APP_DIR} в исключения Защитника Windows перед скачиванием?", default=True):
+            ok, msg = add_defender_exclusion(APP_DIR)
+            console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+            time.sleep(0.5)
 
 
 def ensure_dns_ready() -> bool:
@@ -512,6 +526,7 @@ def run_manual_menu(bundle: BundlePaths) -> int:
                 continue
             if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
                 continue
+            ensure_defender_exclusion_before_download()
             sync_ok, sync_msg = sync_runtime_configs()
             upd_ok, upd_msg, new_bundle = check_and_update_bundle(force=True, console=console)
             deno_ok, deno_msg, _ = check_and_update_deno(force=True, console=console)
@@ -554,6 +569,9 @@ def main() -> int:
 
     setup_logging()
     logger.info("Interactive session initialized with administrator privileges.")
+
+    if discover_bundle_paths() is None:
+        ensure_defender_exclusion_before_download()
 
     console.print("[cyan]Проверка и обновление компонентов...[/cyan]")
     sync_ok, sync_msg = sync_runtime_configs()

@@ -131,6 +131,27 @@ def add_defender_exclusion(target_dir: Path = APP_DIR) -> tuple[bool, str]:
         return False, f"Ошибка добавления исключения: {exc}"
 
 
+def remove_defender_exclusion(target_dir: Path = APP_DIR) -> tuple[bool, str]:
+    escaped = str(target_dir.resolve()).replace("'", "''")
+    ps_cmd = f"Remove-MpPreference -ExclusionPath '{escaped}' -ErrorAction SilentlyContinue"
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if res.returncode == 0:
+            logger.info("Removed Defender exclusion: %s", target_dir)
+            return True, f"Исключение Защитника Windows для {target_dir} удалено."
+        return False, res.stderr.strip() or res.stdout.strip()
+    except Exception as exc:
+        logger.debug("Remove-MpPreference exception: %s", exc)
+        return False, str(exc)
+
+
 def open_smart_app_control_settings() -> None:
     try:
         os.startfile("windowsdefender://appbrowser")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import shutil
@@ -21,6 +22,7 @@ from rich.progress import (
 )
 
 from config.settings import (
+    APP_DIR,
     BIN_DIR,
     BUNDLE_COMMIT_API,
     BUNDLE_DIR,
@@ -52,6 +54,22 @@ class BundlePaths:
     lua_auto: Path
     cygwin_bash: Path | None
     blockcheck2_sh: Path | None
+
+
+def _get_app_tmp_dir(prefix: str) -> Path:
+    base_tmp = APP_DIR / "_tmp"
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base_tmp)))
+
+
+def _cleanup_app_tmp(tmp_dir: Path) -> None:
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    base_tmp = APP_DIR / "_tmp"
+    try:
+        if base_tmp.exists() and not any(base_tmp.iterdir()):
+            base_tmp.rmdir()
+    except Exception:
+        pass
 
 
 def _stream_download_with_progress(
@@ -188,7 +206,7 @@ def check_and_update_bundle(
         force: bool = False,
         console: Console | None = None,
 ) -> tuple[bool, str, BundlePaths | None]:
-    """Check GitHub master commit of bol-van/zapret-win-bundle and download/extract if newer."""
+    """Check GitHub master commit of bol-van/zapret-win-bundle and download/extract inside APP_DIR/_tmp."""
     ensure_app_dirs()
     state = load_state()
     current_sha = state.get("bundle_commit", "")
@@ -217,7 +235,7 @@ def check_and_update_bundle(
         return True, f"Движок zapret2 актуален ({current_sha[:7] or 'local'}).", existing_paths
 
     logger.info("Downloading zapret-win-bundle from %s ...", BUNDLE_ZIP_URL)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="yt_zapret2_dl_"))
+    tmp_dir = _get_app_tmp_dir("bundle_")
     zip_path = tmp_dir / "bundle.zip"
     extract_dir = tmp_dir / "extracted"
 
@@ -248,13 +266,24 @@ def check_and_update_bundle(
             save_state(state)
 
         return True, f"Движок zapret2 обновлён ({latest_sha[:7] if latest_sha else 'master'}).", paths
+    except OSError as exc:
+        logger.exception("Bundle download/install OS error: %s", exc)
+        av_hint = ""
+        if exc.errno in (errno.EINVAL, errno.EACCES, errno.ENOENT):
+            av_hint = (
+                f" Файл заблокирован или удалён антивирусом/Защитником Windows! "
+                f"Добавьте папку {APP_DIR} в исключения антивируса и повторите."
+            )
+        if existing_paths is not None:
+            return False, f"Ошибка обновления ({exc}).{av_hint} Используется локальная версия.", existing_paths
+        return False, f"Ошибка загрузки zapret-win-bundle ({exc}).{av_hint}", None
     except Exception as exc:
         logger.exception("Bundle download/install failed: %s", exc)
         if existing_paths is not None:
             return False, f"Ошибка обновления ({exc}), используется локальная версия.", existing_paths
         return False, f"Критическая ошибка загрузки zapret-win-bundle: {exc}", None
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _cleanup_app_tmp(tmp_dir)
 
 
 def check_and_update_deno(
@@ -293,7 +322,7 @@ def check_and_update_deno(
         return True, f"JS-рантайм Deno актуален ({current_ver or 'local'}).", DENO_EXE
 
     logger.info("Downloading Deno from %s ...", download_url)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="yt_zapret2_deno_"))
+    tmp_dir = _get_app_tmp_dir("deno_")
     zip_path = tmp_dir / "deno.zip"
     extract_dir = tmp_dir / "extracted"
 
@@ -324,4 +353,4 @@ def check_and_update_deno(
             return False, f"Ошибка обновления Deno ({exc}), используется локальная версия.", DENO_EXE
         return False, f"Не удалось скачать Deno ({exc}).", None
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _cleanup_app_tmp(tmp_dir)

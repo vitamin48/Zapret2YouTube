@@ -15,6 +15,7 @@ from config.settings import (
     shutdown_logging,
 )
 from core.engine import build_winws2_args
+from core.security_check import remove_defender_exclusion
 from core.updater import BundlePaths
 
 logger = logging.getLogger(__name__)
@@ -145,7 +146,7 @@ def cleanup_windivert_driver() -> list[str]:
 
 
 def complete_uninstall() -> tuple[bool, list[str]]:
-    """Completely remove Windows service, WinDivert driver, and all APP_DIR files (even when running from portable py)."""
+    """Completely remove Windows service, WinDivert driver, Defender exclusion, and all APP_DIR files."""
     report: list[str] = []
 
     ok, msg = stop_and_delete_service()
@@ -159,6 +160,10 @@ def complete_uninstall() -> tuple[bool, list[str]]:
 
     time.sleep(0.5)
     report.extend(cleanup_windivert_driver())
+
+    rem_ok, rem_msg = remove_defender_exclusion(APP_DIR)
+    if rem_ok:
+        report.append(rem_msg)
 
     shutdown_logging()
     time.sleep(0.3)
@@ -184,7 +189,6 @@ def complete_uninstall() -> tuple[bool, list[str]]:
             report.append(f"Не удалось полностью удалить {APP_DIR}: {exc}")
             return False, report
 
-    # Portable Python is executing from APP_DIR\py: remove everything unlocked now and schedule delayed rmdir
     for child in list(APP_DIR.iterdir()):
         if child.name.lower() == "py":
             continue
