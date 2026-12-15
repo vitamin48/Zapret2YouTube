@@ -19,12 +19,17 @@ BUNDLE_REPO = "bol-van/zapret-win-bundle"
 BUNDLE_COMMIT_API = f"https://api.github.com/repos/{BUNDLE_REPO}/commits/master"
 BUNDLE_ZIP_URL = f"https://github.com/{BUNDLE_REPO}/archive/refs/heads/master.zip"
 
+DENO_API_URL = "https://api.github.com/repos/denoland/deno/releases/latest"
+DENO_ZIP_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_CONFIG_DIR = PROJECT_ROOT / "config"
 LOCAL_DOMAINS_FILE = LOCAL_CONFIG_DIR / "domains.txt"
 LOCAL_STRATEGIES_FILE = LOCAL_CONFIG_DIR / "strategies.json"
 
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / APP_NAME
+BIN_DIR = APP_DIR / "bin"
+DENO_EXE = BIN_DIR / "deno.exe"
 BUNDLE_DIR = APP_DIR / "bundle"
 LOGS_DIR = APP_DIR / "logs"
 MAIN_LOG_FILE = LOGS_DIR / "yt-zapret2.log"
@@ -37,6 +42,7 @@ RUNTIME_STRATEGIES_FILE = APP_DIR / "strategies.json"
 
 DEFAULT_STATE: dict[str, Any] = {
     "bundle_commit": "",
+    "deno_version": "",
     "strategies_version": "",
     "remote_config_base_url": "",
     "selected_strategy_id": "",
@@ -51,6 +57,7 @@ DEFAULT_STATE: dict[str, Any] = {
 
 def ensure_app_dirs() -> None:
     APP_DIR.mkdir(parents=True, exist_ok=True)
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -82,7 +89,6 @@ def setup_logging() -> logging.Logger:
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
 
-    # Reduce third-party HTTP debug noise while keeping useful traces
     logging.getLogger("httpcore").setLevel(logging.INFO)
     logging.getLogger("httpx").setLevel(logging.INFO)
 

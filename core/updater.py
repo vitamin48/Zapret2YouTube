@@ -11,9 +11,13 @@ from pathlib import Path
 import httpx
 
 from config.settings import (
+    BIN_DIR,
     BUNDLE_COMMIT_API,
     BUNDLE_DIR,
     BUNDLE_ZIP_URL,
+    DENO_API_URL,
+    DENO_EXE,
+    DENO_ZIP_URL,
     LOCAL_DOMAINS_FILE,
     LOCAL_STRATEGIES_FILE,
     RUNTIME_DOMAINS_FILE,
@@ -45,7 +49,6 @@ def discover_bundle_paths() -> BundlePaths | None:
     winws2_candidates = list(BUNDLE_DIR.rglob("winws2.exe"))
     standalone_exe: Path | None = None
     for cand in winws2_candidates:
-        # Standalone winws2.exe sits alongside cygwin1.dll (per bol-van docs)
         if (cand.parent / "cygwin1.dll").exists():
             standalone_exe = cand
             break
@@ -59,7 +62,6 @@ def discover_bundle_paths() -> BundlePaths | None:
         return None
 
     def _find_lua(filename: str) -> Path | None:
-        # Prefer lua inside blockcheck/zapret2/lua or zapret-winws/lua
         matches = list(BUNDLE_DIR.rglob(filename))
         if not matches:
             return None
@@ -205,5 +207,72 @@ def check_and_update_bundle(force: bool = False) -> tuple[bool, str, BundlePaths
         if existing_paths is not None:
             return False, f"Ошибка обновления ({exc}), используется локальная версия.", existing_paths
         return False, f"Критическая ошибка загрузки zapret-win-bundle: {exc}", None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def check_and_update_deno(force: bool = False) -> tuple[bool, str, Path | None]:
+    """Download/update official deno.exe for yt-dlp YouTube JS challenge solving."""
+    ensure_app_dirs()
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    state = load_state()
+    current_ver = state.get("deno_version", "")
+    latest_ver = ""
+    download_url = DENO_ZIP_URL
+
+    try:
+        with httpx.Client(
+                timeout=10.0,
+                trust_env=False,
+                headers={"User-Agent": "yt-zapret2-deno-updater"},
+                follow_redirects=True,
+        ) as client:
+            resp = client.get(DENO_API_URL)
+            if resp.status_code == 200:
+                data = resp.json()
+                latest_ver = str(data.get("tag_name", ""))
+                for asset in data.get("assets", []):
+                    if asset.get("name") == "deno-x86_64-pc-windows-msvc.zip":
+                        download_url = asset.get("browser_download_url") or download_url
+                        break
+                logger.info("Latest Deno release: %s (installed: %s)", latest_ver, current_ver or "none")
+    except Exception as exc:
+        logger.warning("Failed to check Deno version: %s", exc)
+
+    need_download = force or (not DENO_EXE.exists()) or (bool(latest_ver) and latest_ver != current_ver)
+    if not need_download:
+        return True, f"JS-рантайм Deno актуален ({current_ver or 'local'}).", DENO_EXE
+
+    logger.info("Downloading Deno from %s ...", download_url)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="yt_zapret2_deno_"))
+    zip_path = tmp_dir / "deno.zip"
+    extract_dir = tmp_dir / "extracted"
+
+    try:
+        with httpx.Client(timeout=90.0, trust_env=False, follow_redirects=True) as client:
+            with client.stream("GET", download_url) as stream:
+                stream.raise_for_status()
+                with zip_path.open("wb") as f:
+                    for chunk in stream.iter_bytes(chunk_size=65536):
+                        f.write(chunk)
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(extract_dir)
+
+        found = next(extract_dir.rglob("deno.exe"), None)
+        if not found:
+            raise RuntimeError("В архиве не найден deno.exe")
+
+        shutil.copy2(found, DENO_EXE)
+        if latest_ver:
+            state["deno_version"] = latest_ver
+            save_state(state)
+
+        return True, f"JS-рантайм Deno обновлён ({latest_ver or 'latest'}).", DENO_EXE
+    except Exception as exc:
+        logger.exception("Deno download failed: %s", exc)
+        if DENO_EXE.exists():
+            return False, f"Ошибка обновления Deno ({exc}), используется локальная версия.", DENO_EXE
+        return False, f"Не удалось скачать Deno ({exc}).", None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

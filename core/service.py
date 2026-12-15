@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -144,37 +145,63 @@ def cleanup_windivert_driver() -> list[str]:
 
 
 def complete_uninstall() -> tuple[bool, list[str]]:
-    """Completely remove Windows service, WinDivert driver, and all APP_DIR files."""
+    """Completely remove Windows service, WinDivert driver, and all APP_DIR files (even when running from portable py)."""
     report: list[str] = []
 
     ok, msg = stop_and_delete_service()
     report.append(msg)
 
-    # Ensure no stray winws2.exe from our bundle remains running
     try:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "winws2.exe"],
-            capture_output=True,
-            timeout=5,
-        )
+        subprocess.run(["taskkill", "/F", "/IM", "winws2.exe"], capture_output=True, timeout=5)
+        subprocess.run(["taskkill", "/F", "/IM", "deno.exe"], capture_output=True, timeout=5)
     except Exception:
         pass
 
     time.sleep(0.5)
     report.extend(cleanup_windivert_driver())
 
-    # Release open log file handles before deleting APP_DIR
     shutdown_logging()
     time.sleep(0.3)
 
-    if APP_DIR.exists():
+    if not APP_DIR.exists():
+        report.append("Файлы приложения уже отсутствовали.")
+        return True, report
+
+    running_inside_app_dir = False
+    try:
+        exe_resolved = Path(sys.executable).resolve()
+        app_resolved = APP_DIR.resolve()
+        running_inside_app_dir = str(exe_resolved).lower().startswith(str(app_resolved).lower() + "\\")
+    except Exception:
+        pass
+
+    if not running_inside_app_dir:
         try:
             shutil.rmtree(APP_DIR)
-            report.append(f"Папка приложения удалена: {APP_DIR}")
+            report.append(f"Папка приложения полностью удалена: {APP_DIR}")
             return True, report
         except Exception as exc:
             report.append(f"Не удалось полностью удалить {APP_DIR}: {exc}")
             return False, report
 
-    report.append("Файлы приложения уже отсутствовали.")
+    # Portable Python is executing from APP_DIR\py: remove everything unlocked now and schedule delayed rmdir
+    for child in list(APP_DIR.iterdir()):
+        if child.name.lower() == "py":
+            continue
+        try:
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(
+        ["cmd.exe", "/c", f'ping 127.0.0.1 -n 3 > nul & rmdir /s /q "{APP_DIR}"'],
+        creationflags=flags,
+        close_fds=True,
+    )
+    report.append(
+        f"Все данные удалены; портативный Python в {APP_DIR} будет окончательно удалён через 2 секунды после выхода.")
     return True, report

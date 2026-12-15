@@ -9,7 +9,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from bench.tester import DeepTestResult, YouTubeDeepTester
+from bench.tester import DeepTestResult, YouTubeDeepTester, check_system_dns
 from core.engine import Winws2Engine
 from core.updater import BundlePaths
 
@@ -36,6 +36,16 @@ def pick_best_strategy(
         console: Console,
 ) -> StrategyBenchmark | None:
     """Approach 1: Benchmark all strategies in catalog using deep YouTube + googlevideo test."""
+    dns_ok, ips, dns_err = check_system_dns("www.youtube.com")
+    if not dns_ok:
+        console.print("\n[bold red]ОШИБКА СИСТЕМНОГО DNS: www.youtube.com не разрешается в IP![/bold red]")
+        console.print(f"[yellow]Детали: {dns_err}[/yellow]")
+        console.print(
+            "[dim]Если вы только что закрыли Happ/VPN — подождите 5 секунд или перезапустите сетевой адаптер / включите DoH в Windows.[/dim]")
+        return None
+
+    console.print(f"[dim]DNS OK: www.youtube.com -> {', '.join(ips[:3])}[/dim]")
+
     strategies = load_strategies(strategies_file)
     if not strategies:
         console.print("[red]Каталог стратегий пуст![/red]")
