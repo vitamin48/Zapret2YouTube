@@ -22,7 +22,7 @@ $CodeDir = Join-Path $AppDir "app"
 $AppCommitFile = Join-Path $AppDir ".app_commit"
 $ReqHashFile = Join-Path $AppDir ".req_hash"
 
-if ($RepoOwner -eq "YOUR_GITHUB_USERNAME") {
+if ($RepoOwner -eq "vitamin48") {
     Write-Host "[!] Укажите ваш GitHub username в переменной `$RepoOwner внутри Zapret2YouTube.ps1!" -ForegroundColor Red
     return
 }
