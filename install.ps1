@@ -1,31 +1,27 @@
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = "SilentlyContinue"
 $ErrorActionPreference = "Stop"
 
-# === НАСТРОЙТЕ ПОД СВОЙ GITHUB-РЕПОЗИТОРИЙ ===
+# === НАСТРОЙКИ РЕПОЗИТОРИЯ ===
 $RepoOwner = "vitamin48"
 $RepoName  = "Zapret2YouTube"
 $Branch    = "main"
-# =============================================
+# =============================
 
-$ScriptRawUrl = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$Branch/Zapret2YouTube.ps1"
+$ScriptRawUrl  = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$Branch/install.ps1"
 $RepoCommitApi = "https://api.github.com/repos/$RepoOwner/$RepoName/commits/$Branch"
-$RepoZipUrl = "https://github.com/$RepoOwner/$RepoName/archive/refs/heads/$Branch.zip"
+$RepoZipUrl    = "https://github.com/$RepoOwner/$RepoName/archive/refs/heads/$Branch.zip"
 
 $PythonEmbedUrl = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip"
-$GetPipUrl = "https://bootstrap.pypa.io/get-pip.py"
+$GetPipUrl      = "https://bootstrap.pypa.io/get-pip.py"
 
-$AppDir = Join-Path $env:LOCALAPPDATA "yt-zapret2"
-$PyDir = Join-Path $AppDir "py"
-$PyExe = Join-Path $PyDir "python.exe"
-$CodeDir = Join-Path $AppDir "app"
+$AppDir        = Join-Path $env:LOCALAPPDATA "yt-zapret2"
+$PyDir         = Join-Path $AppDir "py"
+$PyExe         = Join-Path $PyDir "python.exe"
+$CodeDir       = Join-Path $AppDir "app"
 $AppCommitFile = Join-Path $AppDir ".app_commit"
-$ReqHashFile = Join-Path $AppDir ".req_hash"
-
-if ($RepoOwner -eq "vitamin48") {
-    Write-Host "[!] Укажите ваш GitHub username в переменной `$RepoOwner внутри Zapret2YouTube.ps1!" -ForegroundColor Red
-    return
-}
+$ReqHashFile   = Join-Path $AppDir ".req_hash"
 
 # 1. Проверка прав администратора (если нет — перезапускаем через UAC)
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
