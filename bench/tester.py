@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 TEST_VIDEO_URLS = [
     "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
-    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    "https://www.youtube.com/watch?v=M7lc1UVf-VE",
 ]
 
 TARGET_DOWNLOAD_BYTES = 1_572_864  # 1.5 MB stream sample
@@ -56,6 +56,58 @@ class _YtdlpLogger:
         logger.error("[yt-dlp] %s", msg)
 
 
+def _collect_candidate_urls(info: dict | None) -> list[str]:
+    """Extract direct googlevideo.com stream URLs from yt-dlp info dict without needing JS runtime."""
+    if not isinstance(info, dict):
+        return []
+
+    scored: list[tuple[int, str]] = []
+    for fmt in info.get("formats") or []:
+        if not isinstance(fmt, dict):
+            continue
+        url = fmt.get("url") or ""
+        if not url.startswith("http") or "googlevideo.com" not in url:
+            continue
+
+        ext = (fmt.get("ext") or "").lower()
+        note = (fmt.get("format_note") or "").lower()
+        proto = (fmt.get("protocol") or "").lower()
+        if ext == "mhtml" or "storyboard" in note:
+            continue
+        if fmt.get("vcodec") == "none" and fmt.get("acodec") == "none":
+            continue
+
+        prio = 0
+        if str(fmt.get("format_id")) == "18":
+            prio += 100
+        if proto == "https" and "videoplayback" in url:
+            prio += 50
+        if fmt.get("vcodec") != "none" and fmt.get("acodec") != "none":
+            prio += 20
+        if "m3u8" in proto or ".m3u8" in url:
+            prio -= 40
+        tbr = fmt.get("tbr") or 0
+        try:
+            prio += min(int(float(tbr) // 100), 15)
+        except (TypeError, ValueError):
+            pass
+
+        scored.append((prio, url))
+
+    top_url = info.get("url")
+    if isinstance(top_url, str) and top_url.startswith("http") and "googlevideo.com" in top_url:
+        scored.append((80, top_url))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    unique_urls: list[str] = []
+    for _, url in scored:
+        if url not in unique_urls:
+            unique_urls.append(url)
+        if len(unique_urls) >= 3:
+            break
+    return unique_urls
+
+
 class YouTubeDeepTester:
     """Deep tester: TLS/HTTP check on youtube.com + real chunk download from googlevideo.com."""
 
@@ -78,36 +130,45 @@ class YouTubeDeepTester:
             logger.warning("youtube.com probe failed after %.1fms: %s", elapsed_ms, exc)
             return False, 0, elapsed_ms, f"youtube.com error: {exc}"
 
-    def _extract_googlevideo_url(self) -> tuple[str | None, str]:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "format": "best[ext=mp4][height<=720]/best[height<=720]/best",
-            "socket_timeout": 7,
-            "retries": 1,
-            "nocheckcertificate": False,
-            "logger": _YtdlpLogger(),
-        }
+    def _extract_googlevideo_urls(self) -> tuple[list[str], str]:
+        client_profiles = [
+            ["android_vr"],
+            ["tv", "web_safari", "web"],
+        ]
         last_err = ""
-        for video_url in TEST_VIDEO_URLS:
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(video_url, download=False)
-                stream_url = info.get("url") if isinstance(info, dict) else None
-                if not stream_url and isinstance(info, dict):
-                    for fmt in info.get("formats", []):
-                        if fmt.get("url") and "googlevideo.com" in fmt["url"]:
-                            stream_url = fmt["url"]
-                            break
-                if stream_url:
-                    host = urlparse(stream_url).netloc
-                    logger.info("Extracted googlevideo stream host: %s", host)
-                    return stream_url, ""
-            except Exception as exc:
-                last_err = str(exc)
-                logger.warning("yt-dlp failed for %s: %s", video_url, exc)
-        return None, f"yt-dlp extraction failed: {last_err}"
+
+        for clients in client_profiles:
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "ignore_no_formats_error": True,
+                "format": "18/b/bv*/ba",
+                "socket_timeout": 7,
+                "retries": 1,
+                "nocheckcertificate": False,
+                "extractor_args": {"youtube": {"player_client": clients}},
+                "logger": _YtdlpLogger(),
+            }
+            for video_url in TEST_VIDEO_URLS:
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(video_url, download=False)
+                    urls = _collect_candidate_urls(info)
+                    if urls:
+                        logger.info(
+                            "Extracted %d googlevideo URL(s) via %s (primary host: %s)",
+                            len(urls),
+                            clients,
+                            urlparse(urls[0]).netloc,
+                        )
+                        return urls, ""
+                    last_err = f"Форматы googlevideo не найдены (clients={clients})"
+                except Exception as exc:
+                    last_err = str(exc)
+                    logger.warning("yt-dlp failed for %s (clients=%s): %s", video_url, clients, exc)
+
+        return [], f"yt-dlp extraction failed: {last_err}"
 
     def _measure_googlevideo_stream(self, stream_url: str) -> tuple[bool, float, int, float, str]:
         host = urlparse(stream_url).netloc
@@ -130,7 +191,6 @@ class YouTubeDeepTester:
                         total += len(chunk)
                         if total >= TARGET_DOWNLOAD_BYTES:
                             break
-                        # Abort slow stall if > 10s spent without completing 1.5 MB
                         if (time.perf_counter() - t0) > 10.0:
                             break
 
@@ -163,16 +223,23 @@ class YouTubeDeepTester:
             res.error = yt_err
             return res
 
-        stream_url, ext_err = self._extract_googlevideo_url()
-        if not stream_url:
+        stream_urls, ext_err = self._extract_googlevideo_urls()
+        if not stream_urls:
             res.error = ext_err
             return res
 
-        res.stream_host = urlparse(stream_url).netloc
-        gv_ok, mbps, downloaded, elapsed, gv_err = self._measure_googlevideo_stream(stream_url)
-        res.googlevideo_ok = gv_ok
-        res.googlevideo_speed_mbps = mbps
-        res.downloaded_bytes = downloaded
-        res.elapsed_sec = elapsed
-        res.error = gv_err
+        last_gv_err = ""
+        for url in stream_urls:
+            res.stream_host = urlparse(url).netloc
+            gv_ok, mbps, downloaded, elapsed, gv_err = self._measure_googlevideo_stream(url)
+            res.googlevideo_ok = gv_ok
+            res.googlevideo_speed_mbps = mbps
+            res.downloaded_bytes = downloaded
+            res.elapsed_sec = elapsed
+            res.error = gv_err
+            if gv_ok:
+                return res
+            last_gv_err = gv_err
+
+        res.error = last_gv_err
         return res
