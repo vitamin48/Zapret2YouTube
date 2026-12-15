@@ -12,9 +12,12 @@ from bench.auto_picker import pick_best_strategy
 from bench.blockcheck import run_blockcheck2_for_youtube
 from bench.circular import test_circular_strategy
 from bench.tester import (
-    check_system_dns,
+    DOH_PROVIDERS,
     detect_active_physical_adapter,
+    diagnose_youtube_dns,
+    enable_windows_doh,
     heal_network_adapter,
+    probe_working_doh_provider,
 )
 from config.settings import (
     APP_DIR,
@@ -120,7 +123,7 @@ def ensure_defender_exclusion_before_download() -> None:
     if sec.defender_realtime and sec.app_dir_excluded is False:
         console.print("\n[yellow][!] Защитник Windows активен, а папка приложения ещё не в исключениях.[/yellow]")
         console.print(
-            f"[dim]Архив zapret-win-bundle содержит WinDivert/winws2.exe и без исключения может быть удалён Защитником при скачивании.[/dim]")
+            "[dim]Архив zapret-win-bundle содержит WinDivert/winws2.exe и без исключения может быть удалён Защитником при скачивании.[/dim]")
         if Confirm.ask(f"Добавить папку {APP_DIR} в исключения Защитника Windows перед скачиванием?", default=True):
             ok, msg = add_defender_exclusion(APP_DIR)
             console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
@@ -128,13 +131,54 @@ def ensure_defender_exclusion_before_download() -> None:
 
 
 def ensure_dns_ready() -> bool:
-    dns_ok, ips, dns_err = check_system_dns("www.youtube.com")
-    if dns_ok:
-        console.print(f"[green][OK][/green] Системный DNS работает: www.youtube.com -> {', '.join(ips[:2])}")
+    diag = diagnose_youtube_dns("www.youtube.com")
+    if diag.ok:
+        console.print(
+            f"[green][OK][/green] Системный DNS чист и работает: www.youtube.com -> {', '.join(diag.system_ips[:2])}")
         return True
 
+    if diag.is_spoofed:
+        console.print("\n[bold red][!] ОБНАРУЖЕНА ПОДМЕНА DNS (DNS HIJACKING)![/bold red]")
+        console.print(f"[yellow]{diag.error}[/yellow]")
+        console.print(
+            "[dim]Из-за этого winws2 пытается подключиться к заглушке провайдера вместо серверов YouTube.[/dim]")
+
+        adapter = detect_active_physical_adapter()
+        doh_choice = diag.doh_provider
+        if not doh_choice:
+            probed = probe_working_doh_provider("www.youtube.com")
+            if probed:
+                doh_choice = probed[0]
+
+        if adapter and doh_choice:
+            provider_label = DOH_PROVIDERS[doh_choice]["label"]
+            console.print(f"\nНайдено подключение: [bold cyan]{adapter.alias}[/bold cyan] ({adapter.description})")
+            console.print(f"Доступен шифрованный DoH-резолвер: [green]{provider_label}[/green]")
+            if Confirm.ask(
+                    f"Включить {provider_label} с шифрованием DoH на подключении '{adapter.alias}' автоматически?",
+                    default=True):
+                _, logs = enable_windows_doh(adapter, provider=doh_choice)
+                for line in logs:
+                    console.print(f"  [cyan]• {line}[/cyan]")
+                time.sleep(1.0)
+                diag2 = diagnose_youtube_dns("www.youtube.com")
+                if diag2.ok:
+                    console.print(
+                        f"[green][OK][/green] Подмена DNS устранена! www.youtube.com -> {', '.join(diag2.system_ips[:2])}")
+                    return True
+                console.print(f"[red]После настройки DoH DNS всё ещё отвечает некорректно: {diag2.error}[/red]")
+        elif not adapter:
+            console.print(
+                "[yellow]Не удалось определить активный физический адаптер. Включите DoH (8.8.8.8 или 1.1.1.1) вручную в параметрах сети Windows 11.[/yellow]")
+        else:
+            console.print(
+                "[yellow]DoH-серверы 8.8.8.8 / 1.1.1.1 недоступны — включите DoH вручную или проверьте соединение.[/yellow]")
+
+        return Confirm.ask("Продолжить без исправления DNS (подбор почти наверняка провалится)?", default=False)
+
+    # DNS did not resolve at all
     console.print("\n[bold red][!] Системный DNS не может разрешить www.youtube.com![/bold red]")
-    console.print(f"[yellow]Причина: {dns_err}[/yellow]")
+    console.print(f"[yellow]Причина: {diag.error}[/yellow]")
 
     adapter = detect_active_physical_adapter()
     if adapter:
@@ -144,11 +188,27 @@ def ensure_dns_ready() -> bool:
             _, logs = heal_network_adapter(adapter)
             for line in logs:
                 console.print(f"  [dim]• {line}[/dim]")
-            dns_ok2, ips2, dns_err2 = check_system_dns("www.youtube.com")
-            if dns_ok2:
-                console.print(f"[green][OK][/green] DNS восстановлен: www.youtube.com -> {', '.join(ips2[:2])}")
+            diag2 = diagnose_youtube_dns("www.youtube.com")
+            if diag2.ok:
+                console.print(
+                    f"[green][OK][/green] DNS восстановлен: www.youtube.com -> {', '.join(diag2.system_ips[:2])}")
                 return True
-            console.print(f"[red]DNS всё ещё не отвечает: {dns_err2}[/red]")
+            if diag2.is_spoofed:
+                return ensure_dns_ready()
+            probed = probe_working_doh_provider("www.youtube.com")
+            if probed and Confirm.ask(
+                    f"Системный DNS не отвечает, но доступен {DOH_PROVIDERS[probed[0]]['label']}. Настроить DoH на '{adapter.alias}'?",
+                    default=True,
+            ):
+                _, doh_logs = enable_windows_doh(adapter, provider=probed[0])
+                for line in doh_logs:
+                    console.print(f"  [cyan]• {line}[/cyan]")
+                diag3 = diagnose_youtube_dns("www.youtube.com")
+                if diag3.ok:
+                    console.print(
+                        f"[green][OK][/green] DNS восстановлен через DoH: www.youtube.com -> {', '.join(diag3.system_ips[:2])}")
+                    return True
+            console.print(f"[red]DNS всё ещё не отвечает: {diag2.error}[/red]")
     else:
         console.print("[yellow]Не удалось определить активный физический сетевой адаптер автоматически.[/yellow]")
 
@@ -233,10 +293,15 @@ def run_foreground_strategy(bundle: BundlePaths, state: dict) -> None:
 
 def show_diagnostics() -> None:
     svc_inst, svc_run, svc_state = get_service_status()
-    dns_ok, ips, dns_err = check_system_dns("www.youtube.com")
+    diag = diagnose_youtube_dns("www.youtube.com")
     console.print("\n[cyan]Диагностика:[/cyan]")
     console.print(f"  Служба             : {svc_state} (установлена={svc_inst}, работает={svc_run})")
-    console.print(f"  DNS youtube.com    : {'OK -> ' + ', '.join(ips[:2]) if dns_ok else 'FAIL -> ' + dns_err}")
+    if diag.ok:
+        console.print(f"  DNS youtube.com    : [green]OK[/green] -> {', '.join(diag.system_ips[:2])}")
+    elif diag.is_spoofed:
+        console.print(f"  DNS youtube.com    : [red]ПОДМЕНА DNS[/red] -> {diag.error}")
+    else:
+        console.print(f"  DNS youtube.com    : [red]FAIL[/red] -> {diag.error}")
     console.print(f"  Основной лог       : [bold]{MAIN_LOG_FILE}[/bold]")
     console.print(f"  Отладка winws2     : [bold]{WINWS2_DEBUG_LOG}[/bold]")
 
@@ -250,7 +315,7 @@ def show_diagnostics() -> None:
 def run_automatic_wizard(bundle: BundlePaths) -> str:
     """
     Guided automatic installation flow:
-    Smart App Control -> VPN warning & Competitors -> DNS (+ adapter heal) -> Pick best strategy -> Install?
+    Smart App Control -> VPN warning & Competitors -> DNS (+ DoH / adapter heal) -> Pick best strategy -> Install?
     Returns 'manual' to enter manual menu, or 'exit' to quit.
     """
     console.print("\n" + "=" * 64)
@@ -280,7 +345,7 @@ def run_automatic_wizard(bundle: BundlePaths) -> str:
     if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
         return "manual" if Confirm.ask("Перейти в ручное меню?", default=False) else "exit"
 
-    # Шаг 3: Проверка системного DNS (с предложением перезапуска адаптера)
+    # Шаг 3: Проверка системного DNS (с детектом подмены, DoH и перезапуском адаптера)
     console.print("\n[bold white]Шаг 3/4: Проверка системного DNS...[/bold white]")
     if not ensure_dns_ready():
         return "manual" if Confirm.ask("Перейти в ручное меню?", default=False) else "exit"
@@ -430,6 +495,8 @@ def run_manual_menu(bundle: BundlePaths) -> int:
             warn_if_vpn_running()
             if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
                 continue
+            if not ensure_dns_ready():
+                continue
             winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_FILE, RUNTIME_STRATEGIES_FILE, console)
             if winner:
                 state["selected_strategy_id"] = winner.strategy.get("id", "catalog")
@@ -452,6 +519,8 @@ def run_manual_menu(bundle: BundlePaths) -> int:
             warn_if_vpn_running()
             if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
                 continue
+            if not ensure_dns_ready():
+                continue
             tcp_args, res = run_blockcheck2_for_youtube(bundle, RUNTIME_DOMAINS_FILE, console)
             if tcp_args:
                 state["selected_strategy_id"] = "blockcheck2"
@@ -473,6 +542,8 @@ def run_manual_menu(bundle: BundlePaths) -> int:
                 continue
             warn_if_vpn_running()
             if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
+                continue
+            if not ensure_dns_ready():
                 continue
             raw_args, res = test_circular_strategy(bundle, RUNTIME_DOMAINS_FILE, console)
             state["selected_strategy_id"] = "circular"
