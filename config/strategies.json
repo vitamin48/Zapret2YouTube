@@ -1,0 +1,177 @@
+{
+  "version": "1.0.0",
+  "strategies": [
+    {
+      "id": "wssize_multidisorder",
+      "name": "YouTube WS (wssize + multidisorder)",
+      "description": "Сжатие TCP-окна (wssize) против замедления googlevideo + multidisorder по SNI",
+      "tcp_args": [
+        "--payload=all",
+        "--in-range=-s1",
+        "--lua-desync=wssize:wsize=1:scale=6",
+        "--in-range=x",
+        "--payload=tls_client_hello",
+        "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "wssize_multidisorder_simple",
+      "name": "YouTube WS Compact (wssize + pos=1,midsld)",
+      "description": "Облегчённый YouTube WS с разбиением по началу и середине домена",
+      "tcp_args": [
+        "--out-range=-d10",
+        "--lua-desync=wssize:wsize=1:scale=6",
+        "--payload=tls_client_hello",
+        "--lua-desync=multidisorder:pos=1,midsld"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=8"
+      ]
+    },
+    {
+      "id": "wssize_fake_autottl",
+      "name": "YouTube WS + Fake TLS (autottl)",
+      "description": "Комбинация wssize с фейковыми TLS-пакетами через autottl и multisplit",
+      "tcp_args": [
+        "--payload=all",
+        "--in-range=-s1",
+        "--lua-desync=wssize:wsize=1:scale=6",
+        "--in-range=x",
+        "--payload=tls_client_hello",
+        "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:ip_autottl=-2,3-20:repeats=6",
+        "--lua-desync=multisplit:pos=1,midsld"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "multisplit_fake_seqovl",
+      "name": "Multisplit + Fake SeqOvl (681)",
+      "description": "Нарезка ClientHello с наложением фейкового TLS-шаблона",
+      "tcp_args": [
+        "--payload=tls_client_hello",
+        "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=fake_default_tls"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "fake_tls_badsum_split",
+      "name": "Fake TLS (badsum + rndsni) + Multisplit",
+      "description": "Серия фейковых TLS с битой контрольной суммой и случайным SNI",
+      "tcp_args": [
+        "--payload=tls_client_hello",
+        "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:badsum:repeats=6",
+        "--lua-desync=multisplit:pos=1,midsld"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "fake_tls_tcp_md5",
+      "name": "Fake TLS (tcp_md5 + autottl) + FakedSplit",
+      "description": "Фейки с опцией TCP MD5 и автоподбором TTL через fakedsplit",
+      "tcp_args": [
+        "--out-range=-d10",
+        "--payload=tls_client_hello",
+        "--lua-desync=fakedsplit:pos=midsld:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "fake_tls_seq_ack",
+      "name": "Fake TLS (tcp_seq + tcp_ack=-66000)",
+      "description": "Десинхронизация с некорректным ACK и фейковыми TLS-пакетами",
+      "tcp_args": [
+        "--out-range=-d10",
+        "--payload=tls_client_hello",
+        "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=2:tcp_ack=-66000:repeats=8",
+        "--lua-desync=multisplit:pos=1,sniext+1,midsld"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "hostfakesplit_google",
+      "name": "HostFakeSplit (www.google.com)",
+      "description": "Подмена и разбиение имени хоста внутри ClientHello на лету",
+      "tcp_args": [
+        "--payload=tls_client_hello",
+        "--lua-desync=hostfakesplit:midhost=midsld:host=www.google.com:tcp_md5"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "hostfakesplit_badsum",
+      "name": "HostFakeSplit (badsum + seqovl)",
+      "description": "HostFakeSplit с перекрытием SNI и битой контрольной суммой",
+      "tcp_args": [
+        "--payload=tls_client_hello",
+        "--lua-desync=hostfakesplit:host=www.google.com:midhost=host-2:seqovl=sniext+3:badsum:tcp_md5"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "syndata_multisplit",
+      "name": "SynData + Multisplit",
+      "description": "Передача TLS-данных на этапе SYN с последующим multisplit",
+      "tcp_args": [
+        "--payload=tls_client_hello",
+        "--lua-desync=syndata:blob=fake_default_tls",
+        "--lua-desync=multisplit:pos=1,sld+1,midsld:seqovl=5"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "multidisorder_sni_slicing",
+      "name": "MultiDisorder Deep SNI Slicing",
+      "description": "Мелкая обратная нарезка всех ключевых маркеров SNI без фейков",
+      "tcp_args": [
+        "--payload=tls_client_hello",
+        "--lua-desync=multidisorder:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=6"
+      ]
+    },
+    {
+      "id": "multisplit_pos10_seqovl1",
+      "name": "Multisplit Classic (pos=10, seqovl=1)",
+      "description": "Классический перенос стратегии для GGC-серверов на zapret2",
+      "tcp_args": [
+        "--payload=tls_client_hello",
+        "--lua-desync=multisplit:pos=10:seqovl=1"
+      ],
+      "udp_args": [
+        "--payload=quic_initial",
+        "--lua-desync=fake:blob=fake_default_quic:repeats=4"
+      ]
+    }
+  ]
+}
