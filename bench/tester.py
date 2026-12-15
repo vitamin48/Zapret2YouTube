@@ -22,6 +22,24 @@ TEST_VIDEO_URLS = [
 
 TARGET_DOWNLOAD_BYTES = 1_572_864  # 1.5 MB stream sample
 
+VIRTUAL_ADAPTER_KEYWORDS = (
+    "wintun",
+    "wireguard",
+    "tap-",
+    "tun",
+    "happ",
+    "hyper-v",
+    "vethernet",
+    "vmware",
+    "virtualbox",
+    "loopback",
+    "bluetooth",
+    "vpn",
+    "nekobox",
+    "sing-box",
+    "xray",
+)
+
 
 def check_system_dns(host: str = "www.youtube.com") -> tuple[bool, list[str], str]:
     """Verify system DNS resolution before running strategy benchmarks."""
@@ -57,6 +75,162 @@ def check_system_dns(host: str = "www.youtube.com") -> tuple[bool, list[str], st
             pass
         logger.error("System DNS failed for %s: %s | Active DNS: %s", host, exc, dns_details or "unknown")
         return False, [], f"{exc}" + (f" | Активные DNS: {dns_details}" if dns_details else "")
+
+
+@dataclass
+class NetworkAdapterInfo:
+    alias: str
+    description: str
+    interface_index: int
+    status: str
+
+
+def detect_active_physical_adapter() -> NetworkAdapterInfo | None:
+    """Detect the primary physical network adapter used for default internet routing."""
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | "
+        "Sort-Object { $_.RouteMetric + $_.InterfaceMetric };"
+        "$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' };"
+        "$result = @();"
+        "foreach ($r in $routes) {"
+        "  $a = $adapters | Where-Object { $_.ifIndex -eq $r.ifIndex } | Select-Object -First 1;"
+        "  if ($a) { $result += @{alias=$a.Name; desc=$a.InterfaceDescription; idx=[int]$a.ifIndex; status=[string]$a.Status} }"
+        "}"
+        "if ($result.Count -eq 0) {"
+        "  foreach ($a in $adapters) { $result += @{alias=$a.Name; desc=$a.InterfaceDescription; idx=[int]$a.ifIndex; status=[string]$a.Status} }"
+        "}"
+        "$result | ConvertTo-Json -Compress"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        parsed = json.loads(res.stdout.strip())
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+
+        for item in parsed:
+            alias = str(item.get("alias") or "")
+            desc = str(item.get("desc") or "")
+            combined = f"{alias} {desc}".lower()
+            if any(k in combined for k in VIRTUAL_ADAPTER_KEYWORDS):
+                continue
+            return NetworkAdapterInfo(
+                alias=alias,
+                description=desc,
+                interface_index=int(item["idx"]),
+                status=str(item.get("status") or "Up"),
+            )
+    except Exception as exc:
+        logger.warning("Failed to detect active physical adapter: %s", exc)
+    return None
+
+
+def heal_network_adapter(adapter: NetworkAdapterInfo) -> tuple[bool, list[str]]:
+    """Flush DNS, reset leftover local VPN DNS (127.x/198.18.x/172.19.x) if present, and cycle adapter."""
+    logs: list[str] = []
+
+    try:
+        subprocess.run(["ipconfig.exe", "/flushdns"], capture_output=True, timeout=6)
+        logs.append("Кэш DNS Windows очищен (ipconfig /flushdns).")
+    except Exception as exc:
+        logs.append(f"Не удалось выполнить ipconfig /flushdns: {exc}")
+
+    # Check if adapter has leftover local/VPN DNS and reset only in that case
+    try:
+        dns_res = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                f"(Get-DnsClientServerAddress -InterfaceIndex {adapter.interface_index} -AddressFamily IPv4).ServerAddresses | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+        )
+        if dns_res.returncode == 0 and dns_res.stdout.strip():
+            addrs = json.loads(dns_res.stdout.strip())
+            if isinstance(addrs, str):
+                addrs = [addrs]
+            if any(a.startswith(("127.", "198.18.", "172.19.")) for a in (addrs or [])):
+                subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-Command",
+                        f"Set-DnsClientServerAddress -InterfaceIndex {adapter.interface_index} -ResetServerAddresses",
+                    ],
+                    capture_output=True,
+                    timeout=6,
+                )
+                logs.append(
+                    f"На '{adapter.alias}' обнаружен зависший локальный DNS ({', '.join(addrs)}) — сброшен на DHCP.")
+    except Exception as exc:
+        logger.debug("DNS check/reset warning: %s", exc)
+
+    escaped_alias = adapter.alias.replace("'", "''")
+    try:
+        dis = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", f"Disable-NetAdapter -Name '{escaped_alias}' -Confirm:$false"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if dis.returncode != 0:
+            err = dis.stderr.strip() or dis.stdout.strip()
+            logs.append(f"Не удалось отключить '{adapter.alias}': {err}")
+            return False, logs
+        logs.append(f"Подключение '{adapter.alias}' отключено.")
+        time.sleep(2.0)
+
+        en = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", f"Enable-NetAdapter -Name '{escaped_alias}' -Confirm:$false"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if en.returncode != 0:
+            err = en.stderr.strip() or en.stdout.strip()
+            logs.append(f"Не удалось включить '{adapter.alias}': {err}")
+            return False, logs
+        logs.append(f"Подключение '{adapter.alias}' включено, ожидаю сеть...")
+
+        for _ in range(12):
+            time.sleep(1.0)
+            st_res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", f"(Get-NetAdapter -Name '{escaped_alias}').Status"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            if st_res.stdout.strip().lower() == "up":
+                time.sleep(1.5)
+                logs.append(f"Подключение '{adapter.alias}' снова активно.")
+                return True, logs
+
+        logs.append(f"Адаптер '{adapter.alias}' включён, но ещё получает IP-адрес.")
+        return True, logs
+    except Exception as exc:
+        logger.exception("heal_network_adapter failed: %s", exc)
+        logs.append(f"Ошибка перезапуска адаптера: {exc}")
+        return False, logs
 
 
 @dataclass
@@ -188,7 +362,7 @@ class YouTubeDeepTester:
 
     def _extract_candidates(self) -> tuple[list[_StreamCandidate], str]:
         client_profiles: list[list[str] | None] = [
-            None,  # Default clients (with Deno JS runtime, full web/tv formats work!)
+            None,
             ["tv", "web_safari"],
             ["android"],
         ]

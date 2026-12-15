@@ -11,7 +11,11 @@ from rich.prompt import Confirm, Prompt
 from bench.auto_picker import pick_best_strategy
 from bench.blockcheck import run_blockcheck2_for_youtube
 from bench.circular import test_circular_strategy
-from bench.tester import check_system_dns
+from bench.tester import (
+    check_system_dns,
+    detect_active_physical_adapter,
+    heal_network_adapter,
+)
 from config.settings import (
     APP_DIR,
     MAIN_LOG_FILE,
@@ -26,7 +30,7 @@ from config.settings import (
     shutdown_logging,
 )
 from core.engine import Winws2Engine
-from core.process_guard import check_competitors
+from core.process_guard import check_competitors, stop_competitors
 from core.security_check import (
     SecurityStatus,
     add_defender_exclusion,
@@ -50,15 +54,25 @@ console = Console()
 logger = logging.getLogger(__name__)
 
 
-def ensure_no_competitors(allow_own_service: bool = False) -> bool:
+def warn_if_vpn_running() -> None:
+    console.print(
+        "[yellow]Напоминание: перед подбором стратегий VPN (в т.ч. Happ) должен быть выключен — иначе тест будет ложным.[/yellow]")
+    report = check_competitors(own_winws2_running=False)
+    if report.vpn_processes:
+        vpn_list = ", ".join(f"{name} (PID {pid})" for pid, name in report.vpn_processes)
+        console.print(f"[bold yellow][!] Обнаружены запущенные VPN-процессы: {vpn_list}[/bold yellow]")
+        console.print(
+            "[yellow]Отключите VPN в интерфейсе приложения и нажмите Enter, когда будете готовы продолжить.[/yellow]")
+        Prompt.ask("Нажмите Enter для продолжения", default="")
+
+
+def ensure_no_competitors(allow_own_service: bool = False, interactive_kill: bool = True) -> bool:
     _, own_running, _ = get_service_status()
     report = check_competitors(own_winws2_running=(own_running and allow_own_service))
     if not report.has_conflicts:
         return True
 
     console.print("\n[bold red]ОБНАРУЖЕНЫ КОНКУРИРУЮЩИЕ ПРОЦЕССЫ / СЛУЖБЫ ОБХОДА DPI![/bold red]")
-    console.print(
-        "[yellow]Завершите их самостоятельно перед продолжением (автоматическое закрытие отключено):[/yellow]")
     for pid, name, exe in report.processes:
         console.print(f"  • Процесс: [bold]{name}[/bold] (PID {pid}) — {exe}")
     for svc_name, svc_disp in report.services:
@@ -66,25 +80,70 @@ def ensure_no_competitors(allow_own_service: bool = False) -> bool:
     if report.windivert_busy_by_other:
         console.print("  • Драйвер [bold]WinDivert[/bold] сейчас активен и занят другой программой.")
 
-    console.print("\nЗакройте указанные программы/службы и выберите пункт меню заново.")
+    if interactive_kill and Confirm.ask(
+            "\nЗавершить/остановить найденные конкурирующие процессы и службы автоматически?", default=True):
+        actions = stop_competitors(report)
+        for act in actions:
+            console.print(f"  [cyan]• {act}[/cyan]")
+        time.sleep(0.5)
+        recheck = check_competitors(own_winws2_running=(own_running and allow_own_service))
+        if not recheck.has_conflicts:
+            console.print("[green][OK] Конкурирующие процессы остановлены.[/green]")
+            return True
+        console.print("[red]Не все конкуренты удалось остановить автоматически. Закройте их вручную.[/red]")
+        return False
+
+    console.print("[yellow]Завершите указанные программы/службы и повторите шаг.[/yellow]")
     return False
 
 
-def ensure_sac_allows_execution(sec: SecurityStatus) -> bool:
+def ensure_sac_allows_execution(sec: SecurityStatus, strict_auto: bool = False) -> bool:
     if not sec.sac_blocking:
         return True
     console.print(
         "\n[bold red]ВНИМАНИЕ: Включён Smart App Control (Интеллектуальное управление приложениями)![/bold red]")
     console.print(
         "[yellow]Windows 11 заблокирует запуск winws2.exe и deno.exe, пока Smart App Control не выключен.[/yellow]")
-    if Confirm.ask("Открыть настройки Smart App Control в Безопасности Windows?", default=True):
+    console.print(
+        "[dim]Путь: Безопасность Windows -> Управление приложениями и браузером -> Параметры интеллектуального управления -> Выкл.[/dim]")
+    if Confirm.ask("Открыть настройки Smart App Control сейчас?", default=True):
         open_smart_app_control_settings()
+    if strict_auto:
+        return Confirm.ask("Вы отключили Smart App Control и хотите продолжить?", default=False)
     return Confirm.ask("Всё равно попытаться продолжить?", default=False)
+
+
+def ensure_dns_ready() -> bool:
+    dns_ok, ips, dns_err = check_system_dns("www.youtube.com")
+    if dns_ok:
+        console.print(f"[green][OK][/green] Системный DNS работает: www.youtube.com -> {', '.join(ips[:2])}")
+        return True
+
+    console.print("\n[bold red][!] Системный DNS не может разрешить www.youtube.com![/bold red]")
+    console.print(f"[yellow]Причина: {dns_err}[/yellow]")
+
+    adapter = detect_active_physical_adapter()
+    if adapter:
+        console.print(
+            f"\nНайдено активное сетевое подключение: [bold cyan]{adapter.alias}[/bold cyan] ({adapter.description})")
+        if Confirm.ask(f"Очистить кэш DNS и перезапустить подключение '{adapter.alias}'?", default=True):
+            _, logs = heal_network_adapter(adapter)
+            for line in logs:
+                console.print(f"  [dim]• {line}[/dim]")
+            dns_ok2, ips2, dns_err2 = check_system_dns("www.youtube.com")
+            if dns_ok2:
+                console.print(f"[green][OK][/green] DNS восстановлен: www.youtube.com -> {', '.join(ips2[:2])}")
+                return True
+            console.print(f"[red]DNS всё ещё не отвечает: {dns_err2}[/red]")
+    else:
+        console.print("[yellow]Не удалось определить активный физический сетевой адаптер автоматически.[/yellow]")
+
+    return Confirm.ask("Продолжить без подтверждённого DNS (тесты могут завершиться ошибкой)?", default=False)
 
 
 def handle_security_menu() -> SecurityStatus:
     sec = get_security_status()
-    console.print("\n" + "-" * 62)
+    console.print("\n" + "-" * 64)
     console.print("[bold cyan]Проверка защиты Windows:[/bold cyan]")
     sac_color = "red" if sec.sac_blocking else ("green" if sec.sac_state == 0 else "yellow")
     console.print(f"  Smart App Control        : [{sac_color}]{sec.sac_label}[/{sac_color}]")
@@ -94,7 +153,7 @@ def handle_security_menu() -> SecurityStatus:
         console.print(f"  Защитник Windows (RT)    : {rt_txt} | Папка yt-zapret2: {ex_txt}")
     else:
         console.print("  Защитник Windows         : [dim]не удалось получить статус[/dim]")
-    console.print("-" * 62)
+    console.print("-" * 64)
 
     console.print("  [1] Открыть настройки Smart App Control (Безопасность Windows)")
     console.print("  [2] Добавить папку yt-zapret2 в исключения Защитника Windows")
@@ -111,7 +170,7 @@ def handle_security_menu() -> SecurityStatus:
 
 
 def run_foreground_strategy(bundle: BundlePaths, state: dict) -> None:
-    if not ensure_no_competitors(allow_own_service=False):
+    if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
         return
 
     tcp_args = state.get("custom_tcp_args") or []
@@ -119,7 +178,7 @@ def run_foreground_strategy(bundle: BundlePaths, state: dict) -> None:
     raw_args = state.get("custom_raw_args") or []
 
     if not tcp_args and not raw_args:
-        console.print("[yellow]Сначала подберите стратегию (пункты 1, 2 или 3).[/yellow]")
+        console.print("[yellow]Сначала подберите стратегию.[/yellow]")
         return
 
     strat_name = state.get("selected_strategy_name") or "Пользовательская стратегия"
@@ -174,52 +233,140 @@ def show_diagnostics() -> None:
             console.print(f"  [dim]{ln}[/dim]")
 
 
-def main() -> int:
-    if sys.platform != "win32":
-        console.print("[red]Этот инструмент работает только на Windows (требуется WinDivert).[/red]")
-        return 1
+def run_automatic_wizard(bundle: BundlePaths) -> str:
+    """
+    Guided automatic installation flow:
+    Smart App Control -> VPN warning & Competitors -> DNS (+ adapter heal) -> Pick best strategy -> Install?
+    Returns 'manual' to enter manual menu, or 'exit' to quit.
+    """
+    console.print("\n" + "=" * 64)
+    console.print("[bold cyan]АВТОМАТИЧЕСКАЯ НАСТРОЙКА YOUTUBE (ПОШАГОВО)[/bold cyan]")
+    console.print("=" * 64)
 
-    if not is_admin():
-        console.print("[yellow]Для работы WinDivert и служб Windows требуются права администратора.[/yellow]")
-        if Confirm.ask("Перезапустить от имени администратора (UAC)?", default=True):
-            if relaunch_as_admin():
-                return 0
-            console.print("[red]Не удалось получить права администратора.[/red]")
-        return 1
-
-    setup_logging()
-    logger.info("Interactive session initialized with administrator privileges.")
-
-    console.print(Panel.fit(
-        "[bold cyan]YouTube Zapret2 Auto-Manager[/bold cyan]\nСтрого YouTube | Движок bol-van/zapret2 (winws2) + Deno",
-        border_style="cyan"))
-
+    # Шаг 1: Проверка только Smart App Control
+    console.print("\n[bold white]Шаг 1/4: Проверка Smart App Control...[/bold white]")
     sec = get_security_status()
-    if sec.sac_blocking:
-        console.print(Panel(
-            "[bold red]Включён Smart App Control (Интеллектуальное управление приложениями)![/bold red]\n"
-            "Он заблокирует запуск winws2.exe и deno.exe.\n"
-            "Откройте: Безопасность Windows -> Управление приложениями и браузером -> "
-            "Параметры интеллектуального управления приложениями -> Выкл.",
-            border_style="red",
-        ))
-        if Confirm.ask("Открыть это окно настроек сейчас?", default=False):
-            open_smart_app_control_settings()
+    sac_color = "red" if sec.sac_blocking else ("green" if sec.sac_state == 0 else "yellow")
+    console.print(f"  Smart App Control: [{sac_color}]{sec.sac_label}[/{sac_color}]")
+    if not ensure_sac_allows_execution(sec, strict_auto=True):
+        return "manual" if Confirm.ask("Перейти в ручное меню?", default=False) else "exit"
 
-    with console.status("[cyan]Проверка обновлений движка, Deno и стратегий...[/cyan]"):
-        sync_ok, sync_msg = sync_runtime_configs()
-        upd_ok, upd_msg, bundle = check_and_update_bundle(force=False)
-        deno_ok, deno_msg, _ = check_and_update_deno(force=False)
+    # Шаг 2: Предупреждение о VPN и остановка конкурирующих обходчиков
+    console.print("\n[bold white]Шаг 2/4: Проверка VPN и конкурирующих программ...[/bold white]")
+    warn_if_vpn_running()
 
-    console.print(f"  [{'green' if sync_ok else 'yellow'}]{sync_msg}[/{'green' if sync_ok else 'yellow'}]")
-    console.print(f"  [{'green' if upd_ok else 'red'}]{upd_msg}[/{'green' if upd_ok else 'red'}]")
-    console.print(f"  [{'green' if deno_ok else 'yellow'}]{deno_msg}[/{'green' if deno_ok else 'yellow'}]")
+    _, svc_run, _ = get_service_status()
+    if svc_run:
+        console.print("[yellow]Обнаружена уже работающая служба yt-zapret2.[/yellow]")
+        if Confirm.ask("Остановить текущую службу yt-zapret2 для переподбора стратегии?", default=True):
+            stop_and_delete_service()
+        else:
+            return "manual" if Confirm.ask("Перейти в ручное меню?", default=True) else "exit"
 
-    if bundle is None:
-        console.print(f"[red]Запуск невозможен без zapret-win-bundle. Подробности в логе: {MAIN_LOG_FILE}[/red]")
-        shutdown_logging()
-        return 1
+    if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
+        return "manual" if Confirm.ask("Перейти в ручное меню?", default=False) else "exit"
 
+    # Шаг 3: Проверка системного DNS (с предложением перезапуска адаптера)
+    console.print("\n[bold white]Шаг 3/4: Проверка системного DNS...[/bold white]")
+    if not ensure_dns_ready():
+        return "manual" if Confirm.ask("Перейти в ручное меню?", default=False) else "exit"
+
+    # Шаг 4: Подбор лучшей стратегии (прогон всех 12 -> при неудаче circular -> blockcheck2)
+    console.print("\n[bold white]Шаг 4/4: Подбор рабочей стратегии для YouTube...[/bold white]")
+    state = load_state()
+    winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_FILE, RUNTIME_STRATEGIES_FILE, console)
+
+    strategy_ready = False
+    if winner and winner.result.success:
+        state["selected_strategy_id"] = winner.strategy.get("id", "catalog")
+        state["selected_strategy_name"] = winner.strategy.get("name", "catalog")
+        state["selected_mode"] = "catalog"
+        state["custom_tcp_args"] = winner.strategy.get("tcp_args", [])
+        state["custom_udp_args"] = winner.strategy.get("udp_args", [])
+        state["custom_raw_args"] = []
+        state["last_speed_mbps"] = winner.result.googlevideo_speed_mbps
+        save_state(state)
+        strategy_ready = True
+    else:
+        console.print(
+            "\n[yellow]Ни одна одиночная стратегия не прошла полный тест видеопотока. Пробую оркестратор circular...[/yellow]")
+        raw_args, circ_res = test_circular_strategy(bundle, RUNTIME_DOMAINS_FILE, console)
+        if circ_res.success:
+            state["selected_strategy_id"] = "circular"
+            state["selected_strategy_name"] = "Circular Orchestrator (5 стратегий)"
+            state["selected_mode"] = "circular"
+            state["custom_tcp_args"] = []
+            state["custom_udp_args"] = []
+            state["custom_raw_args"] = raw_args
+            state["last_speed_mbps"] = circ_res.googlevideo_speed_mbps
+            save_state(state)
+            strategy_ready = True
+        else:
+            if Confirm.ask("Попробовать глубокое сканирование через официальный blockcheck2 (2–6 минут)?",
+                           default=False):
+                tcp_args, bc_res = run_blockcheck2_for_youtube(bundle, RUNTIME_DOMAINS_FILE, console)
+                if tcp_args:
+                    state["selected_strategy_id"] = "blockcheck2"
+                    state["selected_strategy_name"] = f"blockcheck2: {' '.join(tcp_args)}"
+                    state["selected_mode"] = "blockcheck2"
+                    state["custom_tcp_args"] = tcp_args
+                    state["custom_udp_args"] = ["--payload=quic_initial",
+                                                "--lua-desync=fake:blob=fake_default_quic:repeats=6"]
+                    state["custom_raw_args"] = []
+                    state["last_speed_mbps"] = bc_res.googlevideo_speed_mbps if bc_res else 0.0
+                    save_state(state)
+                    strategy_ready = True
+
+            if not strategy_ready and winner and winner.result.youtube_ok:
+                state["selected_strategy_id"] = winner.strategy.get("id", "catalog")
+                state["selected_strategy_name"] = winner.strategy.get("name", "catalog")
+                state["selected_mode"] = "catalog"
+                state["custom_tcp_args"] = winner.strategy.get("tcp_args", [])
+                state["custom_udp_args"] = winner.strategy.get("udp_args", [])
+                state["custom_raw_args"] = []
+                state["last_speed_mbps"] = 0.0
+                save_state(state)
+                strategy_ready = True
+                console.print(
+                    f"[yellow]Сохранена частично рабочая стратегия: {state['selected_strategy_name']} (youtube.com открылся).[/yellow]")
+
+    if not strategy_ready:
+        console.print(
+            "[red]К сожалению, рабочая стратегия не найдена. Попробуйте ручной режим или проверьте логи.[/red]")
+        return "manual" if Confirm.ask("Перейти в ручное меню?", default=True) else "exit"
+
+    # Финал: Установка в систему или разовый запуск
+    console.print("\n" + "=" * 64)
+    console.print(f"[bold green]Готово! Выбрана стратегия: {state['selected_strategy_name']}[/bold green]")
+    console.print("=" * 64)
+    console.print("Установить эту стратегию в систему (работает автоматически после перезагрузки)?")
+    console.print("  [1] Да — установить как службу Windows и запустить в фоне (рекомендуется)")
+    console.print("  [2] Нет — запустить только сейчас в этом окне")
+    console.print("  [3] Перейти в ручное меню")
+
+    act = Prompt.ask("Выберите действие", choices=["1", "2", "3"], default="1")
+    if act == "1":
+        ok, msg = install_or_update_service(
+            bundle=bundle,
+            domains_file=RUNTIME_DOMAINS_FILE,
+            tcp_args=state.get("custom_tcp_args") or None,
+            udp_args=state.get("custom_udp_args") or None,
+            raw_args=state.get("custom_raw_args") or None,
+        )
+        console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+        if ok:
+            console.print(
+                "[green]Теперь YouTube работает в фоне и после перезагрузки ПК. Это окно можно закрывать![/green]")
+        return "manual" if Confirm.ask("Открыть ручное меню?", default=False) else "exit"
+
+    if act == "2":
+        run_foreground_strategy(bundle, state)
+        return "manual" if Confirm.ask("Перейти в ручное меню?", default=False) else "exit"
+
+    return "manual"
+
+
+def run_manual_menu(bundle: BundlePaths) -> int:
     while True:
         state = load_state()
         sec = get_security_status()
@@ -237,7 +384,7 @@ def main() -> int:
         console.print("\n" + "=" * 64)
         console.print(f"  Выбранная стратегия : [cyan]{selected_name}[/cyan] ({selected_speed:.2f} Мбит/с)")
         console.print(
-            f"  Служба автозапуска  : "
+            "  Служба автозапуска  : "
             + ("[green]РАБОТАЕТ[/green]" if svc_run else (
                 "[yellow]УСТАНОВЛЕНА (ОСТАНОВЛЕНА)[/yellow]" if svc_inst else "[dim]НЕ УСТАНОВЛЕНА[/dim]"))
         )
@@ -264,9 +411,10 @@ def main() -> int:
                 continue
             if svc_run:
                 console.print(
-                    "[yellow]Остановите установленную службу перед тестом (пункт 9 или sc stop yt-zapret2).[/yellow]")
+                    "[yellow]Остановите установленную службу перед тестом (или используйте пункт 9).[/yellow]")
                 continue
-            if not ensure_no_competitors(allow_own_service=False):
+            warn_if_vpn_running()
+            if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
                 continue
             winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_FILE, RUNTIME_STRATEGIES_FILE, console)
             if winner:
@@ -287,7 +435,8 @@ def main() -> int:
             if svc_run:
                 console.print("[yellow]Остановите установленную службу перед запуском blockcheck2.[/yellow]")
                 continue
-            if not ensure_no_competitors(allow_own_service=False):
+            warn_if_vpn_running()
+            if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
                 continue
             tcp_args, res = run_blockcheck2_for_youtube(bundle, RUNTIME_DOMAINS_FILE, console)
             if tcp_args:
@@ -308,7 +457,8 @@ def main() -> int:
             if svc_run:
                 console.print("[yellow]Остановите установленную службу перед тестом.[/yellow]")
                 continue
-            if not ensure_no_competitors(allow_own_service=False):
+            warn_if_vpn_running()
+            if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
                 continue
             raw_args, res = test_circular_strategy(bundle, RUNTIME_DOMAINS_FILE, console)
             state["selected_strategy_id"] = "circular"
@@ -338,7 +488,7 @@ def main() -> int:
             if not state.get("custom_tcp_args") and not state.get("custom_raw_args"):
                 console.print("[yellow]Сначала подберите или выберите стратегию (пункты 1, 2 или 3).[/yellow]")
                 continue
-            if not ensure_no_competitors(allow_own_service=True):
+            if not ensure_no_competitors(allow_own_service=True, interactive_kill=True):
                 continue
             ok, msg = install_or_update_service(
                 bundle=bundle,
@@ -360,11 +510,11 @@ def main() -> int:
                 console.print(
                     "[yellow]Для обновления файлов winws2.exe сначала остановите службу (или выберите пункт 9).[/yellow]")
                 continue
-            if not ensure_no_competitors(allow_own_service=False):
+            if not ensure_no_competitors(allow_own_service=False, interactive_kill=True):
                 continue
             sync_ok, sync_msg = sync_runtime_configs()
-            upd_ok, upd_msg, new_bundle = check_and_update_bundle(force=True)
-            deno_ok, deno_msg, _ = check_and_update_deno(force=True)
+            upd_ok, upd_msg, new_bundle = check_and_update_bundle(force=True, console=console)
+            deno_ok, deno_msg, _ = check_and_update_deno(force=True, console=console)
             if new_bundle:
                 bundle = new_bundle
             console.print(f"  [{'green' if sync_ok else 'yellow'}]{sync_msg}[/{'green' if sync_ok else 'yellow'}]")
@@ -387,6 +537,61 @@ def main() -> int:
         elif choice == "0":
             shutdown_logging()
             return 0
+
+
+def main() -> int:
+    if sys.platform != "win32":
+        console.print("[red]Этот инструмент работает только на Windows (требуется WinDivert).[/red]")
+        return 1
+
+    if not is_admin():
+        console.print("[yellow]Для работы WinDivert и служб Windows требуются права администратора.[/yellow]")
+        if Confirm.ask("Перезапустить от имени администратора (UAC)?", default=True):
+            if relaunch_as_admin():
+                return 0
+            console.print("[red]Не удалось получить права администратора.[/red]")
+        return 1
+
+    setup_logging()
+    logger.info("Interactive session initialized with administrator privileges.")
+
+    console.print("[cyan]Проверка и обновление компонентов...[/cyan]")
+    sync_ok, sync_msg = sync_runtime_configs()
+    upd_ok, upd_msg, bundle = check_and_update_bundle(force=False, console=console)
+    deno_ok, deno_msg, _ = check_and_update_deno(force=False, console=console)
+
+    if bundle is None:
+        console.print(f"[red]{upd_msg}[/red]")
+        console.print(f"[red]Запуск невозможен без zapret-win-bundle. Подробности в логе: {MAIN_LOG_FILE}[/red]")
+        shutdown_logging()
+        return 1
+
+    # Очищаем консоль один раз перед стартовым меню выбора типа установки
+    console.clear()
+    console.print(Panel.fit(
+        "[bold cyan]YouTube Zapret2 Auto-Manager[/bold cyan]\nСтрого YouTube | Движок bol-van/zapret2 (winws2) + Deno",
+        border_style="cyan"))
+    console.print(f"  [{'green' if sync_ok else 'yellow'}]{sync_msg}[/{'green' if sync_ok else 'yellow'}]")
+    console.print(f"  [{'green' if upd_ok else 'red'}]{upd_msg}[/{'green' if upd_ok else 'red'}]")
+    console.print(f"  [{'green' if deno_ok else 'yellow'}]{deno_msg}[/{'green' if deno_ok else 'yellow'}]")
+
+    console.print("\nВыберите тип установки:")
+    console.print("  [1] - Автоматическая установка (рекомендуется)")
+    console.print("  [2] - Ручная установка (для опытных пользователей)")
+    console.print("  [0] - Выход")
+
+    mode = Prompt.ask("Ваш выбор", choices=["1", "2", "0"], default="1")
+    if mode == "0":
+        shutdown_logging()
+        return 0
+
+    if mode == "1":
+        next_step = run_automatic_wizard(bundle)
+        if next_step != "manual":
+            shutdown_logging()
+            return 0
+
+    return run_manual_menu(bundle)
 
 
 if __name__ == "__main__":

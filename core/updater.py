@@ -7,8 +7,18 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
 
 from config.settings import (
     BIN_DIR,
@@ -27,6 +37,9 @@ from config.settings import (
     save_state,
 )
 
+if TYPE_CHECKING:
+    from rich.console import Console
+
 logger = logging.getLogger(__name__)
 
 
@@ -39,6 +52,36 @@ class BundlePaths:
     lua_auto: Path
     cygwin_bash: Path | None
     blockcheck2_sh: Path | None
+
+
+def _stream_download_with_progress(
+        url: str,
+        dest_path: Path,
+        description: str,
+        console: Console | None = None,
+) -> None:
+    with httpx.Client(timeout=120.0, trust_env=False, follow_redirects=True) as client:
+        with client.stream("GET", url) as stream:
+            stream.raise_for_status()
+            total_header = stream.headers.get("Content-Length")
+            total_bytes = int(total_header) if (total_header and total_header.isdigit()) else None
+
+            progress = Progress(
+                SpinnerColumn(),
+                TextColumn("[cyan]{task.description}"),
+                BarColumn(bar_width=28),
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                TimeRemainingColumn(),
+                console=console,
+                transient=True,
+            )
+            with progress:
+                task_id = progress.add_task(description, total=total_bytes)
+                with dest_path.open("wb") as f:
+                    for chunk in stream.iter_bytes(chunk_size=65536):
+                        f.write(chunk)
+                        progress.update(task_id, advance=len(chunk))
 
 
 def discover_bundle_paths() -> BundlePaths | None:
@@ -141,7 +184,10 @@ def sync_runtime_configs() -> tuple[bool, str]:
         return False, f"Удалённое обновление конфигов не удалось ({exc}); оставлены локальные."
 
 
-def check_and_update_bundle(force: bool = False) -> tuple[bool, str, BundlePaths | None]:
+def check_and_update_bundle(
+        force: bool = False,
+        console: Console | None = None,
+) -> tuple[bool, str, BundlePaths | None]:
     """Check GitHub master commit of bol-van/zapret-win-bundle and download/extract if newer."""
     ensure_app_dirs()
     state = load_state()
@@ -176,12 +222,12 @@ def check_and_update_bundle(force: bool = False) -> tuple[bool, str, BundlePaths
     extract_dir = tmp_dir / "extracted"
 
     try:
-        with httpx.Client(timeout=90.0, trust_env=False, follow_redirects=True) as client:
-            with client.stream("GET", BUNDLE_ZIP_URL) as stream:
-                stream.raise_for_status()
-                with zip_path.open("wb") as f:
-                    for chunk in stream.iter_bytes(chunk_size=65536):
-                        f.write(chunk)
+        _stream_download_with_progress(
+            url=BUNDLE_ZIP_URL,
+            dest_path=zip_path,
+            description="Скачиваю zapret-win-bundle",
+            console=console,
+        )
 
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(extract_dir)
@@ -211,7 +257,10 @@ def check_and_update_bundle(force: bool = False) -> tuple[bool, str, BundlePaths
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def check_and_update_deno(force: bool = False) -> tuple[bool, str, Path | None]:
+def check_and_update_deno(
+        force: bool = False,
+        console: Console | None = None,
+) -> tuple[bool, str, Path | None]:
     """Download/update official deno.exe for yt-dlp YouTube JS challenge solving."""
     ensure_app_dirs()
     BIN_DIR.mkdir(parents=True, exist_ok=True)
@@ -249,12 +298,12 @@ def check_and_update_deno(force: bool = False) -> tuple[bool, str, Path | None]:
     extract_dir = tmp_dir / "extracted"
 
     try:
-        with httpx.Client(timeout=90.0, trust_env=False, follow_redirects=True) as client:
-            with client.stream("GET", download_url) as stream:
-                stream.raise_for_status()
-                with zip_path.open("wb") as f:
-                    for chunk in stream.iter_bytes(chunk_size=65536):
-                        f.write(chunk)
+        _stream_download_with_progress(
+            url=download_url,
+            dest_path=zip_path,
+            description=f"Скачиваю Deno ({latest_ver or 'latest'})",
+            console=console,
+        )
 
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(extract_dir)

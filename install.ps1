@@ -23,6 +23,67 @@ $CodeDir       = Join-Path $AppDir "app"
 $AppCommitFile = Join-Path $AppDir ".app_commit"
 $ReqHashFile   = Join-Path $AppDir ".req_hash"
 
+function Download-FileWithProgress {
+    param(
+        [string]$Url,
+        [string]$OutFile,
+        [string]$Label
+    )
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.AllowAutoRedirect = $true
+    $req.UserAgent = "Zapret2YouTube-Bootstrap"
+    $req.Timeout = 30000
+    $req.ReadWriteTimeout = 30000
+
+    $resp = $null
+    $inStream = $null
+    $outStream = $null
+    try {
+        $resp = $req.GetResponse()
+        $totalBytes = [long]$resp.ContentLength
+        $inStream = $resp.GetResponseStream()
+        $outStream = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
+
+        $buffer = New-Object byte[] 65536
+        [long]$downloaded = 0
+        $lastTick = 0
+
+        while ($true) {
+            $read = $inStream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            $outStream.Write($buffer, 0, $read)
+            $downloaded += $read
+
+            $now = [Environment]::TickCount
+            if (($now - $lastTick) -ge 120) {
+                $lastTick = $now
+                $dlMb = [math]::Round($downloaded / 1MB, 2)
+                if ($totalBytes -gt 0) {
+                    $pct = [int][math]::Min(100, ($downloaded * 100) / $totalBytes)
+                    $totMb = [math]::Round($totalBytes / 1MB, 2)
+                    $filled = [int][math]::Floor($pct / 5)
+                    $bar = ("#" * $filled) + ("-" * (20 - $filled))
+                    Write-Host ("`r[*] {0}: [{1}] {2,3}% ({3} / {4} MB)   " -f $Label, $bar, $pct, $dlMb, $totMb) -NoNewline -ForegroundColor Cyan
+                } else {
+                    Write-Host ("`r[*] {0}: скачано {1} MB...   " -f $Label, $dlMb) -NoNewline -ForegroundColor Cyan
+                }
+            }
+        }
+
+        $finalMb = [math]::Round($downloaded / 1MB, 2)
+        if ($totalBytes -gt 0) {
+            $totMb = [math]::Round($totalBytes / 1MB, 2)
+            Write-Host ("`r[OK] {0}: [####################] 100% ({1} / {2} MB)   " -f $Label, $finalMb, $totMb) -ForegroundColor Green
+        } else {
+            Write-Host ("`r[OK] {0}: скачано {1} MB.                " -f $Label, $finalMb) -ForegroundColor Green
+        }
+    } finally {
+        if ($outStream) { $outStream.Dispose() }
+        if ($inStream)  { $inStream.Dispose() }
+        if ($resp)      { $resp.Dispose() }
+    }
+}
+
 # 1. Проверка прав администратора (если нет — перезапускаем через UAC)
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -61,9 +122,9 @@ if (-not (Test-Path $AppDir)) {
 
 # 3. Установка официального портативного Python Embeddable (1 раз)
 if (-not (Test-Path $PyExe)) {
-    Write-Host "[*] Скачиваю портативный Python 3.12.10 (python.org)..." -ForegroundColor Cyan
     $pyZip = Join-Path $env:TEMP "python-embed.zip"
-    Invoke-WebRequest -Uri $PythonEmbedUrl -OutFile $pyZip -UseBasicParsing
+    Download-FileWithProgress -Url $PythonEmbedUrl -OutFile $pyZip -Label "Скачиваю портативный Python 3.12.10 (python.org)"
+    Write-Host "[*] Распаковываю портативный Python..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Path $PyDir -Force | Out-Null
     Expand-Archive -Path $pyZip -DestinationPath $PyDir -Force
     Remove-Item $pyZip -Force -ErrorAction SilentlyContinue
@@ -78,9 +139,9 @@ if (-not (Test-Path $PyExe)) {
         Set-Content -Path $pthFile.FullName -Value $pthLines -Encoding ASCII
     }
 
-    Write-Host "[*] Устанавливаю pip в портативный Python..." -ForegroundColor Cyan
     $getPip = Join-Path $env:TEMP "get-pip.py"
-    Invoke-WebRequest -Uri $GetPipUrl -OutFile $getPip -UseBasicParsing
+    Download-FileWithProgress -Url $GetPipUrl -OutFile $getPip -Label "Скачиваю get-pip.py"
+    Write-Host "[*] Устанавливаю pip..." -ForegroundColor Cyan
     & $PyExe $getPip --no-warn-script-location
     Remove-Item $getPip -Force -ErrorAction SilentlyContinue
 }
@@ -97,13 +158,13 @@ try {
 
 $needAppUpdate = (-not (Test-Path (Join-Path $CodeDir "main.py"))) -or ($latestCommit -and $latestCommit -ne $currentCommit)
 if ($needAppUpdate) {
-    Write-Host "[*] Скачиваю последнюю версию $RepoName..." -ForegroundColor Cyan
     $repoZip = Join-Path $env:TEMP "yt-zapret2-repo.zip"
     $repoExtract = Join-Path $env:TEMP "yt-zapret2-repo-ex"
     if (Test-Path $repoExtract) { Remove-Item $repoExtract -Recurse -Force }
 
     try {
-        Invoke-WebRequest -Uri $RepoZipUrl -OutFile $repoZip -UseBasicParsing -TimeoutSec 30
+        Download-FileWithProgress -Url $RepoZipUrl -OutFile $repoZip -Label "Скачиваю код $RepoName"
+        Write-Host "[*] Распаковываю файлы проекта..." -ForegroundColor Cyan
         Expand-Archive -Path $repoZip -DestinationPath $repoExtract -Force
         $rootFolder = Get-ChildItem -Path $repoExtract -Directory | Select-Object -First 1
         if (-not $rootFolder) { throw "Пустой архив репозитория." }
@@ -135,6 +196,7 @@ if ($reqHash -ne $savedHash) {
     Set-Content -Path $ReqHashFile -Value $reqHash -NoNewline
 }
 
-# 6. Запуск приложения
+# 6. Очистка экрана и запуск приложения
+Clear-Host
 Set-Location $CodeDir
 & $PyExe (Join-Path $CodeDir "main.py")
