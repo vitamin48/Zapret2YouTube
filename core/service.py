@@ -16,6 +16,7 @@ from config.settings import (
 )
 from core.engine import build_winws2_args
 from core.security_check import remove_defender_exclusion
+from core.shortcut import remove_shortcuts
 from core.updater import BundlePaths
 
 logger = logging.getLogger(__name__)
@@ -146,7 +147,7 @@ def cleanup_windivert_driver() -> list[str]:
 
 
 def complete_uninstall() -> tuple[bool, list[str]]:
-    """Completely remove Windows service, WinDivert driver, Defender exclusion, and all APP_DIR files."""
+    """Completely remove Windows service, WinDivert driver, shortcuts, Defender exclusion, and all APP_DIR files."""
     report: list[str] = []
 
     ok, msg = stop_and_delete_service()
@@ -160,6 +161,7 @@ def complete_uninstall() -> tuple[bool, list[str]]:
 
     time.sleep(0.5)
     report.extend(cleanup_windivert_driver())
+    report.extend(remove_shortcuts())
 
     rem_ok, rem_msg = remove_defender_exclusion(APP_DIR)
     if rem_ok:

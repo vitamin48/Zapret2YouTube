@@ -20,6 +20,7 @@ $AppDir        = Join-Path $env:LOCALAPPDATA "yt-zapret2"
 $PyDir         = Join-Path $AppDir "py"
 $PyExe         = Join-Path $PyDir "python.exe"
 $CodeDir       = Join-Path $AppDir "app"
+$LauncherCopy  = Join-Path $AppDir "launcher.ps1"
 $AppCommitFile = Join-Path $AppDir ".app_commit"
 $ReqHashFile   = Join-Path $AppDir ".req_hash"
 
@@ -32,8 +33,8 @@ function Download-FileWithProgress {
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.AllowAutoRedirect = $true
     $req.UserAgent = "Zapret2YouTube-Bootstrap"
-    $req.Timeout = 30000
-    $req.ReadWriteTimeout = 30000
+    $req.Timeout = 20000
+    $req.ReadWriteTimeout = 20000
 
     $resp = $null
     $inStream = $null
@@ -84,15 +85,23 @@ function Download-FileWithProgress {
     }
 }
 
-# 1. Проверка прав администратора (если нет — перезапускаем через UAC)
+# 1. Проверка прав администратора (если нет — перезапускаем через UAC, поддерживая локальный запуск)
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "[*] Запрашиваю права администратора (UAC)..." -ForegroundColor Yellow
-    Start-Process powershell.exe -Verb RunAs -ArgumentList @(
-        "-NoExit",
-        "-ExecutionPolicy", "Bypass",
-        "-Command", "irm '$ScriptRawUrl' | iex"
-    )
+    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+        Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+            "-NoExit",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "`"$PSCommandPath`""
+        )
+    } else {
+        Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+            "-NoExit",
+            "-ExecutionPolicy", "Bypass",
+            "-Command", "irm '$ScriptRawUrl' | iex"
+        )
+    }
     return
 }
 
@@ -129,7 +138,6 @@ if (-not (Test-Path $PyExe)) {
     Expand-Archive -Path $pyZip -DestinationPath $PyDir -Force
     Remove-Item $pyZip -Force -ErrorAction SilentlyContinue
 
-    # Включаем import site и доступ к папке app в python312._pth
     $pthFile = Get-ChildItem -Path $PyDir -Filter "python*._pth" | Select-Object -First 1
     if ($pthFile) {
         $pthLines = Get-Content $pthFile.FullName | ForEach-Object {
@@ -146,17 +154,25 @@ if (-not (Test-Path $PyExe)) {
     Remove-Item $getPip -Force -ErrorAction SilentlyContinue
 }
 
-# 4. Скачивание или обновление кода проекта с GitHub
+# 4. Скачивание или быстрое обновление кода проекта с GitHub (с оффлайн-фолбэком)
 $currentCommit = if (Test-Path $AppCommitFile) { (Get-Content $AppCommitFile -Raw).Trim() } else { "" }
 $latestCommit = ""
+$githubReachable = $true
 try {
-    $commitInfo = Invoke-RestMethod -Uri $RepoCommitApi -Headers @{ "User-Agent" = "Zapret2YouTube-Bootstrap" } -TimeoutSec 8
+    $commitInfo = Invoke-RestMethod -Uri $RepoCommitApi -Headers @{ "User-Agent" = "Zapret2YouTube-Bootstrap" } -TimeoutSec 4
     $latestCommit = [string]$commitInfo.sha
 } catch {
-    Write-Host "[!] Не удалось проверить обновления репозитория (продолжаю)." -ForegroundColor Yellow
+    $githubReachable = $false
+    if (Test-Path (Join-Path $CodeDir "main.py")) {
+        Write-Host "[!] GitHub недоступен — запускаю локальную версию." -ForegroundColor Yellow
+    } else {
+        Write-Host "[!] Не удалось проверить версию через API, пробую скачать архив..." -ForegroundColor Yellow
+    }
 }
 
-$needAppUpdate = (-not (Test-Path (Join-Path $CodeDir "main.py"))) -or ($latestCommit -and $latestCommit -ne $currentCommit)
+$hasLocalMain = Test-Path (Join-Path $CodeDir "main.py")
+$needAppUpdate = (-not $hasLocalMain) -or ($githubReachable -and $latestCommit -and $latestCommit -ne $currentCommit)
+
 if ($needAppUpdate) {
     $repoZip = Join-Path $env:TEMP "yt-zapret2-repo.zip"
     $repoExtract = Join-Path $env:TEMP "yt-zapret2-repo-ex"
@@ -174,7 +190,7 @@ if ($needAppUpdate) {
         if ($latestCommit) { Set-Content -Path $AppCommitFile -Value $latestCommit -NoNewline }
         Write-Host "[OK] Код проекта обновлён." -ForegroundColor Green
     } catch {
-        if (-not (Test-Path (Join-Path $CodeDir "main.py"))) {
+        if (-not $hasLocalMain) {
             Write-Host "[X] Не удалось скачать проект: $_" -ForegroundColor Red
             return
         }
@@ -183,6 +199,14 @@ if ($needAppUpdate) {
         Remove-Item $repoZip -Force -ErrorAction SilentlyContinue
         Remove-Item $repoExtract -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# Сохраняем локальную копию install.ps1 как launcher.ps1 для гибридного ярлыка
+$repoInstaller = Join-Path $CodeDir "install.ps1"
+if (Test-Path $repoInstaller) {
+    try {
+        Copy-Item -Path $repoInstaller -Destination $LauncherCopy -Force
+    } catch {}
 }
 
 # 5. Установка/обновление Python-зависимостей при изменении requirements.txt
